@@ -99,19 +99,108 @@
   padding: 0 14px 14px;
 }
 
-.body section + section {
-  margin-top: 14px;
-  padding-top: 12px;
+.section + .section {
+  margin-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.section summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  list-style: none;
+  padding: 2px 0 4px;
+}
+
+.section summary::-webkit-details-marker {
+  display: none;
+}
+
+.section summary h2::before {
+  content: "▸";
+  display: inline-block;
+  width: 12px;
+  transition: transform 0.15s;
+}
+
+.section[open] summary h2::before {
+  transform: rotate(90deg);
 }
 
 .body h2 {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.12em;
-  opacity: 0.5;
+  opacity: 0.55;
   font-weight: 600;
-  margin-bottom: 8px;
+}
+
+.sub {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  opacity: 0.4;
+  font-weight: 600;
+  margin: 10px 0 2px;
+}
+
+.dice {
+  all: unset;
+  cursor: pointer;
+  font-size: 17px;
+  line-height: 1;
+  padding: 0 4px;
+  opacity: 0.6;
+  transition: transform 0.2s, opacity 0.2s;
+}
+
+.dice:hover,
+.dice:focus-visible {
+  opacity: 1;
+  transform: rotate(-20deg) scale(1.15);
+}
+
+.saveRow {
+  display: flex;
+  gap: 6px;
+  margin: 8px 0 0;
+}
+
+.saveRow input {
+  flex: 1;
+  min-width: 0;
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+}
+
+.saveRow button {
+  background: rgba(143, 180, 255, 0.12);
+  color: inherit;
+  border: 1px solid rgba(143, 180, 255, 0.3);
+  border-radius: 6px;
+  padding: 5px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.toast {
+  position: absolute;
+  top: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: rgba(20, 22, 36, 0.85);
+  border: 1px solid rgba(143, 180, 255, 0.3);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
 }
 
 .row {
@@ -168,7 +257,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 14px;
+  margin-top: 10px;
 }
 
 .buttons button {
@@ -182,8 +271,19 @@
   cursor: pointer;
 }
 
-.buttons button:hover {
+.buttons button:hover:not(:disabled),
+.saveRow button:hover {
   background: rgba(143, 180, 255, 0.22);
+}
+
+.buttons button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.buttons .primary {
+  background: linear-gradient(90deg, rgba(255, 120, 200, 0.22), rgba(120, 180, 255, 0.22), rgba(140, 255, 190, 0.22));
+  border-color: rgba(200, 200, 255, 0.4);
 }
 
 @media (max-width: 640px) {
