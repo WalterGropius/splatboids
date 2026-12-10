@@ -4,6 +4,9 @@ import { PackedSplats, SparkRenderer, SplatMesh, setPackedSplat } from "@sparkjs
 import { CpuBoidSim } from "./sim/cpu";
 import { type BoidParams, type BoidSim, FLOATS_PER_BOID } from "./sim/types";
 import { WebGpuBoidSim } from "./sim/webgpu";
+import { DEFAULT_JELLY, FlowGrid, type JellyParams, JellySim } from "./jelly/jelly";
+import { FieldGrid } from "./jelly/marching";
+import { createBackDepthMaterial, createBackdrop, createJellyMaterial } from "./jelly/materials";
 
 export type ColorMode = "heading" | "speed" | "density";
 export type Backend = "auto" | "webgpu" | "cpu";
@@ -20,6 +23,9 @@ export interface RenderParams {
   colorMode: ColorMode;
   autoRotate: boolean;
   showAttractor: boolean;
+  /** Draw the gaussians (turn off to see only the jello). */
+  showSplats: boolean;
+  showBox: boolean;
 }
 
 export const DEFAULT_RENDER: RenderParams = {
@@ -30,13 +36,22 @@ export const DEFAULT_RENDER: RenderParams = {
   colorMode: "heading",
   autoRotate: true,
   showAttractor: false,
+  showSplats: true,
+  showBox: true,
 };
+
+/** Upper bound on marching-cubes output, to keep a runaway field from eating memory. */
+const MAX_JELLY_VERTICES = 1_500_000;
+/** Boids beyond this many are subsampled when the flock itself becomes the liquid. */
+const FLOCK_FIELD_BOIDS = 40000;
 
 export interface EngineStats {
   fps: number;
   simMs: number;
   backend: "webgpu" | "cpu" | "…";
   count: number;
+  jellyMs: number;
+  triangles: number;
 }
 
 // iq cosine palette: a + b * cos(2π (c t + d))
@@ -83,9 +98,34 @@ export class SplatBoidsEngine {
   private color = new THREE.Color();
   private disposed = false;
   private attractor: [number, number, number] = [0, 0, 0];
+  private floor: THREE.GridHelper;
+  private backdrop: THREE.Mesh;
+
+  // ---- jello layer
+  private jellyScene = new THREE.Scene();
+  private backScene = new THREE.Scene();
+  private jellyGeom = new THREE.BufferGeometry();
+  private jellyMat = createJellyMaterial();
+  private backMat = createBackDepthMaterial();
+  private jellyFront: THREE.Mesh;
+  private jellyBack: THREE.Mesh;
+  private rtScene: THREE.WebGLRenderTarget;
+  private rtBack: THREE.WebGLRenderTarget;
+  private field: FieldGrid | null = null;
+  private fieldKey = "";
+  private flow: FlowGrid | null = null;
+  private flowKey = "";
+  private boidsPerCell = 1;
+  private jellySim: JellySim | null = null;
+  private jellyKey = "";
+  private fieldDirty = false;
+  private geomArrays: Float32Array | null = null;
+  private jellyMs = 0;
+  private bufferSize = new THREE.Vector2();
 
   params: BoidParams;
   render: RenderParams;
+  jelly: JellyParams = { ...DEFAULT_JELLY };
   onStats?: (s: EngineStats) => void;
 
   constructor(
@@ -99,6 +139,7 @@ export class SplatBoidsEngine {
     this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setClearColor(0x05060a, 1);
+    this.renderer.autoClear = false;
     container.appendChild(this.renderer.domElement);
 
     this.camera = new THREE.PerspectiveCamera(55, 1, 0.05, 200);
@@ -126,6 +167,26 @@ export class SplatBoidsEngine {
       new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.6 }),
     );
     this.scene.add(this.attractorMarker);
+
+    this.floor = new THREE.GridHelper(1, 16, 0x4a5490, 0x262c4a);
+    const fm = this.floor.material as THREE.Material;
+    fm.transparent = true;
+    fm.opacity = 0.35;
+    this.scene.add(this.floor);
+
+    this.backdrop = createBackdrop();
+    this.scene.add(this.backdrop);
+
+    // Jello: one geometry, drawn twice (back faces → thickness, front faces → refraction).
+    this.jellyFront = new THREE.Mesh(this.jellyGeom, this.jellyMat);
+    this.jellyBack = new THREE.Mesh(this.jellyGeom, this.backMat);
+    this.jellyFront.frustumCulled = false;
+    this.jellyBack.frustumCulled = false;
+    this.jellyScene.add(this.jellyFront);
+    this.backScene.add(this.jellyBack);
+    const rtOpts = { type: THREE.HalfFloatType, depthBuffer: true } as const;
+    this.rtScene = new THREE.WebGLRenderTarget(1, 1, rtOpts);
+    this.rtBack = new THREE.WebGLRenderTarget(1, 1, rtOpts);
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
@@ -173,6 +234,9 @@ export class SplatBoidsEngine {
     this.renderer.domElement.style.height = "100%";
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.renderer.getDrawingBufferSize(this.bufferSize);
+    this.rtScene.setSize(this.bufferSize.x, this.bufferSize.y);
+    this.rtBack.setSize(this.bufferSize.x, this.bufferSize.y);
   }
 
   /** Encode every boid as one anisotropic gaussian aligned to its velocity. */
@@ -187,8 +251,21 @@ export class SplatBoidsEngine {
     const arr = packed.packedArray;
     const d = sim.data;
     const n = sim.count;
-    const { splatScale, stretch, thickness, opacity, colorMode } = this.render;
+    const { splatScale, stretch, thickness, opacity, colorMode, showSplats } = this.render;
     const { maxSpeed, minSpeed, maxNeighbors } = this.params;
+
+    // The jello listens to the same step: a coarse flow grid (blobs) or a density field (flock).
+    const J = this.jelly;
+    const flow = J.mode === "blobs" ? this.ensureFlow() : null;
+    flow?.clear();
+    const field = J.mode === "flock" ? this.ensureField() : null;
+    const stride = Math.max(1, Math.ceil(n / FLOCK_FIELD_BOIDS));
+    const ballR = 0.22 * J.blobbiness;
+    const ballW = 0.5 * stride;
+    if (field) {
+      field.clear();
+      this.fieldDirty = true;
+    }
     const c = this.color;
     const invTau = 1 / (Math.PI * 2);
     const speedRange = Math.max(maxSpeed - minSpeed, 1e-3);
@@ -222,7 +299,15 @@ export class SplatBoidsEngine {
         palette(Math.min(d[o + 3] / Math.max(maxNeighbors, 1), 1), c, colorMode);
       }
 
-      setPackedSplat(arr, i, px, py, pz, along, across, across, qx, qy, qz, qw, opacity, c.r, c.g, c.b);
+      if (showSplats) setPackedSplat(arr, i, px, py, pz, along, across, across, qx, qy, qz, qw, opacity, c.r, c.g, c.b);
+      if (flow) flow.deposit(px, py, pz, vx, vy, vz, c.r, c.g, c.b);
+      else if (field && i % stride === 0) field.addBall(px, py, pz, ballR, ballW, c.r, c.g, c.b);
+    }
+
+    if (flow) {
+      let occupied = 0;
+      for (let k = 0; k < flow.count.length; k++) if (flow.count[k] > 0) occupied++;
+      this.boidsPerCell = n / Math.max(occupied, 1);
     }
 
     packed.numSplats = n;
@@ -253,9 +338,19 @@ export class SplatBoidsEngine {
       this.simMs = this.simMs * 0.9 + ms * 0.1;
     }
 
+    if (this.mesh) this.mesh.visible = this.render.showSplats;
+    this.bounds.visible = this.render.showBox;
+    this.floor.visible = this.render.showBox;
+    this.floor.scale.setScalar(this.params.bound * 2);
+    this.floor.position.y = -this.params.bound;
+
+    const tj = performance.now();
+    const jellyVisible = this.updateJelly(dt);
+    this.jellyMs = this.jellyMs * 0.9 + (performance.now() - tj) * 0.1;
+
     this.controls.autoRotate = this.render.autoRotate;
     this.controls.update(dt);
-    this.renderer.render(this.scene, this.camera);
+    this.draw(jellyVisible);
 
     this.frames++;
     this.fpsAccum += dt;
@@ -265,10 +360,141 @@ export class SplatBoidsEngine {
         simMs: this.simMs,
         backend: this.sim?.kind ?? "…",
         count: this.sim?.count ?? 0,
+        jellyMs: this.jelly.mode === "off" ? 0 : this.jellyMs,
+        triangles: this.jelly.mode === "off" ? 0 : this.jellyGeom.drawRange.count / 3,
       });
       this.frames = 0;
       this.fpsAccum = 0;
     }
+  }
+
+  private ensureField() {
+    const span = this.params.bound * 2.2;
+    const key = `${this.jelly.resolution}|${span}`;
+    if (!this.field || key !== this.fieldKey) {
+      this.field = new FieldGrid(Math.round(this.jelly.resolution), -span / 2, span);
+      this.fieldKey = key;
+    }
+    return this.field;
+  }
+
+  private ensureFlow() {
+    const span = this.params.bound * 2.2;
+    const key = `${span}`;
+    if (!this.flow || key !== this.flowKey) {
+      this.flow = new FlowGrid(24, span);
+      this.flowKey = key;
+    }
+    return this.flow;
+  }
+
+  /** Step the jello, rebuild its surface. Returns whether there is anything to draw. */
+  private updateJelly(dt: number) {
+    const J = this.jelly;
+    if (J.mode === "off") {
+      this.jellySim = null;
+      this.jellyKey = "";
+      return false;
+    }
+    const field = this.ensureField();
+
+    if (J.mode === "blobs") {
+      const key = `${Math.round(J.blobs)}|${J.blobSize}|${this.params.bound}`;
+      if (!this.jellySim || key !== this.jellyKey) {
+        this.jellySim = new JellySim(Math.round(J.blobs), J.blobSize, this.params.bound);
+        this.jellyKey = key;
+      }
+      this.jellySim.step(dt, J, this.flow, this.boidsPerCell);
+      field.clear();
+      this.jellySim.writeField(field, J.blobbiness);
+      this.fieldDirty = true;
+    } else {
+      this.jellySim = null;
+      this.jellyKey = "";
+    }
+
+    if (this.fieldDirty) {
+      this.fieldDirty = false;
+      field.polygonize(J.threshold, MAX_JELLY_VERTICES);
+      this.uploadJelly(field);
+    }
+    return this.jellyGeom.drawRange.count > 0;
+  }
+
+  private uploadJelly(field: FieldGrid) {
+    const count = field.vertexCount;
+    if (field.positions !== this.geomArrays) {
+      // The mesher grew its buffers: wrap the new arrays in a fresh geometry.
+      this.jellyGeom.dispose();
+      this.jellyGeom = new THREE.BufferGeometry();
+      const attr = (a: Float32Array) => new THREE.BufferAttribute(a, 3).setUsage(THREE.DynamicDrawUsage);
+      this.jellyGeom.setAttribute("position", attr(field.positions));
+      this.jellyGeom.setAttribute("normal", attr(field.normals));
+      this.jellyGeom.setAttribute("color", attr(field.colors));
+      this.jellyFront.geometry = this.jellyGeom;
+      this.jellyBack.geometry = this.jellyGeom;
+      this.geomArrays = field.positions;
+    } else {
+      for (const name of ["position", "normal", "color"]) {
+        const a = this.jellyGeom.getAttribute(name) as THREE.BufferAttribute;
+        a.clearUpdateRanges();
+        a.addUpdateRange(0, count * 3);
+        a.needsUpdate = true;
+      }
+    }
+    this.jellyGeom.setDrawRange(0, count);
+  }
+
+  /**
+   * Without jello: one plain pass. With jello:
+   *   1. background + splats → rtScene (what the jello refracts)
+   *   2. jello back faces → rtBack (linear depth, for thickness)
+   *   3. screen: jello front faces (refracting rtScene), then the scene again,
+   *      depth-tested against the jello so only splats in front of it draw on top.
+   */
+  private draw(jelly: boolean) {
+    const r = this.renderer;
+    if (!jelly) {
+      r.setRenderTarget(null);
+      r.clear();
+      r.render(this.scene, this.camera);
+      return;
+    }
+    const J = this.jelly;
+    const u = this.jellyMat.uniforms;
+    u.tScene.value = this.rtScene.texture;
+    u.tBack.value = this.rtBack.texture;
+    u.uProj.value.copy(this.camera.projectionMatrix);
+    u.uResolution.value.copy(this.bufferSize);
+    u.uIor.value = J.ior;
+    u.uRefraction.value = J.refraction;
+    u.uDispersion.value = J.dispersion;
+    u.uAbsorption.value = J.absorption;
+    u.uGlow.value = J.glow;
+    u.uGloss.value = J.gloss;
+
+    r.setRenderTarget(this.rtScene);
+    r.clear();
+    r.render(this.scene, this.camera);
+
+    r.setRenderTarget(this.rtBack);
+    r.setClearColor(0x000000, 0);
+    r.clear();
+    r.render(this.backScene, this.camera);
+    r.setClearColor(0x05060a, 1);
+
+    r.setRenderTarget(null);
+    r.clear();
+    r.render(this.jellyScene, this.camera);
+    // Spark already sorted for this frame in pass 1; don't kick off a second update.
+    this.spark.autoUpdate = false;
+    r.render(this.scene, this.camera);
+    this.spark.autoUpdate = true;
+  }
+
+  /** Throw the jello back into fresh blobs. */
+  resetJelly() {
+    this.jellyKey = "";
   }
 
   /** Force a re-encode (e.g. when only render params changed and the sim is paused). */
@@ -288,6 +514,11 @@ export class SplatBoidsEngine {
     this.resizeObserver.disconnect();
     this.sim?.dispose();
     this.mesh?.dispose();
+    this.jellyGeom.dispose();
+    this.jellyMat.dispose();
+    this.backMat.dispose();
+    this.rtScene.dispose();
+    this.rtBack.dispose();
     this.controls.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();

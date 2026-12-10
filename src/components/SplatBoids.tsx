@@ -5,12 +5,28 @@ import {
   type Backend,
   type ColorMode,
   CPU_MAX_BOIDS,
-  DEFAULT_RENDER,
   type EngineStats,
   type RenderParams,
   SplatBoidsEngine,
 } from "@/lib/engine";
-import { type BoidParams, DEFAULT_PARAMS } from "@/lib/sim/types";
+import type { JellyMode, JellyParams } from "@/lib/jelly/jelly";
+import {
+  BUILTIN_PRESETS,
+  decodeSettings,
+  encodeSettings,
+  FLOCK_SLIDERS,
+  JELLY_OPTIC_SLIDERS,
+  JELLY_PHYSICS_SLIDERS,
+  JELLY_SURFACE_SLIDERS,
+  loadUserPresets,
+  randomize,
+  type RandomizeGroup,
+  type Settings,
+  type SliderSpec,
+  saveUserPresets,
+  SPLAT_SLIDERS,
+} from "@/lib/presets";
+import type { BoidParams } from "@/lib/sim/types";
 import styles from "./SplatBoids.module.css";
 
 const hasWebGpu = () => typeof navigator !== "undefined" && "gpu" in navigator;
@@ -45,30 +61,110 @@ function Slider({ label, value, min, max, step, digits = 2, onChange, onCommit }
   );
 }
 
+function Sliders<T extends object, K extends string>({
+  specs,
+  values,
+  onChange,
+}: {
+  specs: SliderSpec<K>[];
+  values: T;
+  onChange: (k: K, v: number) => void;
+}) {
+  return (
+    <>
+      {specs.map((s) => (
+        <Slider
+          key={s.key}
+          label={s.label}
+          value={(values as Record<string, number>)[s.key]}
+          min={s.min}
+          max={s.max}
+          step={s.step}
+          digits={s.digits}
+          onChange={(v) => onChange(s.key, v)}
+        />
+      ))}
+    </>
+  );
+}
+
+function Section({
+  title,
+  onDice,
+  defaultOpen = true,
+  children,
+}: {
+  title: string;
+  onDice?: () => void;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <details className={styles.section} open={defaultOpen}>
+      <summary>
+        <h2>{title}</h2>
+        {onDice && (
+          <button
+            className={styles.dice}
+            title={`Randomize ${title.toLowerCase()}`}
+            aria-label={`Randomize ${title.toLowerCase()}`}
+            onClick={(e) => {
+              e.preventDefault();
+              onDice();
+            }}
+          >
+            ⚄
+          </button>
+        )}
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+const BUILTIN_PREFIX = "builtin:";
+const USER_PREFIX = "user:";
+
+function initialSettings(): Settings {
+  if (typeof location !== "undefined" && location.hash.startsWith("#s=")) {
+    const s = decodeSettings(location.hash.slice(3));
+    if (s) return s;
+  }
+  return BUILTIN_PRESETS[0].settings;
+}
+
 export default function SplatBoids() {
   const hostRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<SplatBoidsEngine | null>(null);
 
-  const [params, setParams] = useState<BoidParams>(DEFAULT_PARAMS);
-  const [render, setRender] = useState<RenderParams>(DEFAULT_RENDER);
+  const [initial] = useState(initialSettings);
+  const [params, setParams] = useState<BoidParams>(initial.params);
+  const [render, setRender] = useState<RenderParams>(initial.render);
+  const [jelly, setJelly] = useState<JellyParams>(initial.jelly);
   const [backend, setBackend] = useState<Backend>("auto");
   const [count, setCount] = useState(() => (hasWebGpu() ? 30000 : 8000));
   const [pendingCount, setPendingCount] = useState(count);
-  const [stats, setStats] = useState<EngineStats>({ fps: 0, simMs: 0, backend: "…", count: 0 });
+  const [stats, setStats] = useState<EngineStats>({ fps: 0, simMs: 0, backend: "…", count: 0, jellyMs: 0, triangles: 0 });
   const [open, setOpen] = useState(true);
   const [seed, setSeed] = useState(0);
+
+  const [userPresets, setUserPresets] = useState(loadUserPresets);
+  const [presetId, setPresetId] = useState(`${BUILTIN_PREFIX}0`);
+  const [presetName, setPresetName] = useState("");
+  const [toast, setToast] = useState("");
 
   // Create the engine once.
   useEffect(() => {
     if (!hostRef.current) return;
-    const engine = new SplatBoidsEngine(hostRef.current, { ...DEFAULT_PARAMS }, { ...DEFAULT_RENDER });
+    const engine = new SplatBoidsEngine(hostRef.current, { ...initial.params }, { ...initial.render });
+    engine.jelly = { ...initial.jelly };
     engine.onStats = setStats;
     engineRef.current = engine;
     return () => {
       engine.dispose();
       engineRef.current = null;
     };
-  }, []);
+  }, [initial]);
 
   // Rebuild the sim when count, backend or "reset" changes.
   useEffect(() => {
@@ -85,11 +181,84 @@ export default function SplatBoids() {
       engineRef.current.invalidate();
     }
   }, [render]);
+  useEffect(() => {
+    if (engineRef.current) {
+      engineRef.current.jelly = jelly;
+      engineRef.current.invalidate();
+    }
+  }, [jelly]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(""), 1800);
+    return () => clearTimeout(t);
+  }, [toast]);
 
   const maxCount = stats.backend === "cpu" ? CPU_MAX_BOIDS : 150000;
 
-  const p = <K extends keyof BoidParams>(k: K) => (v: number) => setParams((s) => ({ ...s, [k]: v }));
-  const r = <K extends keyof RenderParams>(k: K) => (v: RenderParams[K]) => setRender((s) => ({ ...s, [k]: v }));
+  const p = (k: keyof BoidParams, v: number) => setParams((s) => ({ ...s, [k]: v }));
+  const r = <K extends keyof RenderParams>(k: K, v: RenderParams[K]) => setRender((s) => ({ ...s, [k]: v }));
+  const j = <K extends keyof JellyParams>(k: K, v: JellyParams[K]) => setJelly((s) => ({ ...s, [k]: v }));
+
+  const current = (): Settings => ({ params, render, jelly });
+  const apply = (s: Settings) => {
+    setParams({ ...s.params });
+    setRender({ ...s.render });
+    setJelly({ ...s.jelly });
+  };
+  const roll = (groups?: RandomizeGroup[]) => {
+    apply(randomize(current(), groups));
+    setPresetId("");
+  };
+
+  const selectPreset = (id: string) => {
+    setPresetId(id);
+    const list = id.startsWith(BUILTIN_PREFIX) ? BUILTIN_PRESETS : userPresets;
+    const idx = Number(id.slice(id.indexOf(":") + 1));
+    const preset = list[idx];
+    if (!preset) return;
+    apply(preset.settings);
+    if (id.startsWith(USER_PREFIX)) setPresetName(preset.name);
+    engineRef.current?.resetJelly();
+  };
+
+  const savePreset = () => {
+    const name = presetName.trim() || `Preset ${userPresets.length + 1}`;
+    const existing = userPresets.findIndex((x) => x.name === name);
+    const next = [...userPresets];
+    const entry = { name, settings: current() };
+    if (existing >= 0) next[existing] = entry;
+    else next.push(entry);
+    setUserPresets(next);
+    saveUserPresets(next);
+    setPresetId(`${USER_PREFIX}${existing >= 0 ? existing : next.length - 1}`);
+    setPresetName(name);
+    setToast(existing >= 0 ? `Updated “${name}”` : `Saved “${name}”`);
+  };
+
+  const deletePreset = () => {
+    if (!presetId.startsWith(USER_PREFIX)) return;
+    const idx = Number(presetId.slice(USER_PREFIX.length));
+    const name = userPresets[idx]?.name;
+    const next = userPresets.filter((_, i) => i !== idx);
+    setUserPresets(next);
+    saveUserPresets(next);
+    setPresetId("");
+    setToast(`Deleted “${name}”`);
+  };
+
+  const shareLink = async () => {
+    const url = `${location.origin}${location.pathname}#s=${encodeSettings(current())}`;
+    history.replaceState(null, "", url);
+    try {
+      await navigator.clipboard.writeText(url);
+      setToast("Link copied");
+    } catch {
+      setToast("Link is in the address bar");
+    }
+  };
+
+  const jellyOn = jelly.mode !== "off";
 
   return (
     <main className={styles.root}>
@@ -97,7 +266,7 @@ export default function SplatBoids() {
 
       <header className={styles.title}>
         <h1>splatboids</h1>
-        <p>every boid is one anisotropic 3D gaussian</p>
+        <p>every boid is one anisotropic 3D gaussian{jellyOn ? ", pushing refractive jello around" : ""}</p>
       </header>
 
       <div className={styles.hud}>
@@ -107,7 +276,14 @@ export default function SplatBoids() {
           {stats.backend === "webgpu" ? "WebGPU compute" : stats.backend === "cpu" ? "CPU sim" : "starting…"}
         </span>
         <span>{stats.simMs.toFixed(1)} ms/frame sim+encode</span>
+        {jellyOn && (
+          <span>
+            jello {stats.jellyMs.toFixed(1)} ms · {Math.round(stats.triangles).toLocaleString()} tris
+          </span>
+        )}
       </div>
+
+      {toast && <div className={styles.toast}>{toast}</div>}
 
       <aside className={`${styles.panel} ${open ? "" : styles.collapsed}`}>
         <button className={styles.toggle} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
@@ -116,8 +292,54 @@ export default function SplatBoids() {
 
         {open && (
           <div className={styles.body}>
-            <section>
-              <h2>Flock</h2>
+            <Section title="Presets">
+              <label className={styles.row}>
+                <span className={styles.label}>Preset</span>
+                <select value={presetId} onChange={(e) => selectPreset(e.target.value)}>
+                  <option value="" disabled>
+                    (custom)
+                  </option>
+                  <optgroup label="Built-in">
+                    {BUILTIN_PRESETS.map((x, i) => (
+                      <option key={x.name} value={`${BUILTIN_PREFIX}${i}`}>
+                        {x.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {userPresets.length > 0 && (
+                    <optgroup label="Saved">
+                      {userPresets.map((x, i) => (
+                        <option key={`${x.name}-${i}`} value={`${USER_PREFIX}${i}`}>
+                          {x.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </label>
+              <div className={styles.saveRow}>
+                <input
+                  type="text"
+                  placeholder="Preset name"
+                  value={presetName}
+                  maxLength={40}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && savePreset()}
+                />
+                <button onClick={savePreset}>Save</button>
+              </div>
+              <div className={styles.buttons}>
+                <button className={styles.primary} onClick={() => roll()}>
+                  ⚄ Randomize all
+                </button>
+                <button onClick={shareLink}>Copy link</button>
+                <button onClick={deletePreset} disabled={!presetId.startsWith(USER_PREFIX)}>
+                  Delete
+                </button>
+              </div>
+            </Section>
+
+            <Section title="Flock" onDice={() => roll(["flock"])}>
               <Slider
                 label="Boids"
                 value={Math.min(pendingCount, maxCount)}
@@ -138,72 +360,74 @@ export default function SplatBoids() {
                   <option value="cpu">CPU</option>
                 </select>
               </label>
-              <Slider label="Separation" value={params.separation} min={0} max={4} step={0.05} onChange={p("separation")} />
-              <Slider label="Alignment" value={params.alignment} min={0} max={4} step={0.05} onChange={p("alignment")} />
-              <Slider label="Cohesion" value={params.cohesion} min={0} max={4} step={0.05} onChange={p("cohesion")} />
-              <Slider label="Perception" value={params.perception} min={0.3} max={2.5} step={0.05} onChange={p("perception")} />
-              <Slider
-                label="Personal space"
-                value={params.separationRadius}
-                min={0.05}
-                max={1}
-                step={0.01}
-                onChange={p("separationRadius")}
-              />
-              <Slider label="Max speed" value={params.maxSpeed} min={1} max={10} step={0.1} onChange={p("maxSpeed")} />
-              <Slider label="Min speed" value={params.minSpeed} min={0} max={5} step={0.1} onChange={p("minSpeed")} />
-              <Slider label="Turn force" value={params.maxForce} min={1} max={20} step={0.5} onChange={p("maxForce")} />
-              <Slider label="Wander" value={params.noise} min={0} max={6} step={0.1} onChange={p("noise")} />
-              <Slider label="Attractor" value={params.attractor} min={0} max={2} step={0.05} onChange={p("attractor")} />
-              <Slider
-                label="Max neighbors"
-                value={params.maxNeighbors}
-                min={4}
-                max={128}
-                step={1}
-                digits={0}
-                onChange={p("maxNeighbors")}
-              />
-            </section>
+              <Sliders specs={FLOCK_SLIDERS} values={params} onChange={p} />
+            </Section>
 
-            <section>
-              <h2>Gaussians</h2>
-              <Slider label="Size" value={render.splatScale} min={0.01} max={0.2} step={0.005} digits={3} onChange={r("splatScale")} />
-              <Slider label="Stretch" value={render.stretch} min={0} max={6} step={0.1} onChange={r("stretch")} />
-              <Slider label="Thickness" value={render.thickness} min={0.1} max={1.5} step={0.05} onChange={r("thickness")} />
-              <Slider label="Opacity" value={render.opacity} min={0.05} max={1} step={0.01} onChange={r("opacity")} />
+            <Section title="Gaussians" onDice={() => roll(["splats"])}>
+              <label className={styles.check}>
+                <input type="checkbox" checked={render.showSplats} onChange={(e) => r("showSplats", e.target.checked)} />
+                Show splats
+              </label>
+              <Sliders specs={SPLAT_SLIDERS} values={render} onChange={(k, v) => r(k, v)} />
               <label className={styles.row}>
                 <span className={styles.label}>Color by</span>
-                <select value={render.colorMode} onChange={(e) => r("colorMode")(e.target.value as ColorMode)}>
+                <select value={render.colorMode} onChange={(e) => r("colorMode", e.target.value as ColorMode)}>
                   <option value="heading">Heading</option>
                   <option value="speed">Speed</option>
                   <option value="density">Neighbor density</option>
                 </select>
               </label>
+            </Section>
+
+            <Section title="Jello" onDice={() => roll(["jelly"])}>
+              <label className={styles.row}>
+                <span className={styles.label}>Mode</span>
+                <select value={jelly.mode} onChange={(e) => j("mode", e.target.value as JellyMode)}>
+                  <option value="off">Off</option>
+                  <option value="blobs">Jello blobs</option>
+                  <option value="flock">Flock as liquid</option>
+                </select>
+              </label>
+              {jelly.mode === "blobs" && (
+                <>
+                  <Sliders specs={JELLY_PHYSICS_SLIDERS} values={jelly} onChange={(k, v) => j(k, v)} />
+                  <div className={styles.buttons}>
+                    <button onClick={() => engineRef.current?.resetJelly()}>Reset jello</button>
+                  </div>
+                </>
+              )}
+              {jellyOn && (
+                <>
+                  <h3 className={styles.sub}>Surface</h3>
+                  <Sliders specs={JELLY_SURFACE_SLIDERS} values={jelly} onChange={(k, v) => j(k, v)} />
+                  <h3 className={styles.sub}>Optics</h3>
+                  <Sliders specs={JELLY_OPTIC_SLIDERS} values={jelly} onChange={(k, v) => j(k, v)} />
+                </>
+              )}
+            </Section>
+
+            <Section title="View" defaultOpen={false}>
               <label className={styles.check}>
-                <input type="checkbox" checked={render.autoRotate} onChange={(e) => r("autoRotate")(e.target.checked)} />
+                <input type="checkbox" checked={render.autoRotate} onChange={(e) => r("autoRotate", e.target.checked)} />
                 Auto-rotate camera
+              </label>
+              <label className={styles.check}>
+                <input type="checkbox" checked={render.showBox} onChange={(e) => r("showBox", e.target.checked)} />
+                Show box and floor
               </label>
               <label className={styles.check}>
                 <input
                   type="checkbox"
                   checked={render.showAttractor}
-                  onChange={(e) => r("showAttractor")(e.target.checked)}
+                  onChange={(e) => r("showAttractor", e.target.checked)}
                 />
                 Show attractor
               </label>
-            </section>
+            </Section>
 
             <div className={styles.buttons}>
               <button onClick={() => setSeed((s) => s + 1)}>Re-seed flock</button>
-              <button
-                onClick={() => {
-                  setParams(DEFAULT_PARAMS);
-                  setRender(DEFAULT_RENDER);
-                }}
-              >
-                Defaults
-              </button>
+              <button onClick={() => selectPreset(`${BUILTIN_PREFIX}0`)}>Defaults</button>
               <button onClick={() => engineRef.current?.resetCamera()}>Reset camera</button>
             </div>
           </div>
