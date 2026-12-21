@@ -125,19 +125,18 @@ function Section({
 const BUILTIN_PREFIX = "builtin:";
 const USER_PREFIX = "user:";
 
-function initialSettings(): Settings {
-  if (typeof location !== "undefined" && location.hash.startsWith("#s=")) {
-    const s = decodeSettings(location.hash.slice(3));
-    if (s) return s;
-  }
-  return BUILTIN_PRESETS[0].settings;
+/** Settings carried by the page's share link, if there is one. */
+function linkSettings(): Settings | null {
+  if (typeof location === "undefined" || !location.hash.startsWith("#s=")) return null;
+  return decodeSettings(location.hash.slice(3));
 }
 
 export default function SplatBoids() {
   const hostRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<SplatBoidsEngine | null>(null);
 
-  const [initial] = useState(initialSettings);
+  const [linked] = useState(linkSettings);
+  const [initial] = useState(linked ?? BUILTIN_PRESETS[0].settings);
   const [params, setParams] = useState<BoidParams>(initial.params);
   const [render, setRender] = useState<RenderParams>(initial.render);
   const [jelly, setJelly] = useState<JellyParams>(initial.jelly);
@@ -149,7 +148,7 @@ export default function SplatBoids() {
   const [seed, setSeed] = useState(0);
 
   const [userPresets, setUserPresets] = useState(loadUserPresets);
-  const [presetId, setPresetId] = useState(`${BUILTIN_PREFIX}0`);
+  const [presetId, setPresetId] = useState(linked ? "" : `${BUILTIN_PREFIX}0`);
   const [presetName, setPresetName] = useState("");
   const [toast, setToast] = useState("");
 
@@ -193,6 +192,20 @@ export default function SplatBoids() {
     const t = setTimeout(() => setToast(""), 1800);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // A share link pasted into this tab only changes the hash: the page doesn't reload.
+  useEffect(() => {
+    const onHash = () => {
+      const s = linkSettings();
+      if (!s) return;
+      setParams(s.params);
+      setRender(s.render);
+      setJelly(s.jelly);
+      setPresetId("");
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   const maxCount = stats.backend === "cpu" ? CPU_MAX_BOIDS : 150000;
 

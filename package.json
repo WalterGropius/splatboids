@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "vitest run",
+    "bench": "vitest bench --run"
   },
   "dependencies": {
     "@sparkjsdev/spark": "2.4",
@@ -23,6 +25,7 @@
     "@webgpu/types": "^0.1.74",
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^4.1.12"
   }
 }
