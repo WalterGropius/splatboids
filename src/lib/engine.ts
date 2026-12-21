@@ -7,6 +7,7 @@ import { WebGpuBoidSim } from "./sim/webgpu";
 import { DEFAULT_JELLY, FlowGrid, type JellyParams, JellySim } from "./jelly/jelly";
 import { FieldGrid } from "./jelly/marching";
 import { createBackDepthMaterial, createBackdrop, createJellyMaterial } from "./jelly/materials";
+import { Lure, LURE_STRENGTH } from "./lure";
 
 export type ColorMode = "heading" | "speed" | "density";
 export type Backend = "auto" | "webgpu" | "cpu";
@@ -106,6 +107,7 @@ export class SplatBoidsEngine {
   private backend: Backend = "auto";
   private gpuLosses = 0;
   private attractor: [number, number, number] = [0, 0, 0];
+  private lure: Lure;
   private floor: THREE.GridHelper;
   private backdrop: THREE.Mesh;
 
@@ -159,6 +161,7 @@ export class SplatBoidsEngine {
     this.controls.autoRotateSpeed = 0.35;
     this.controls.minDistance = 2;
     this.controls.maxDistance = 60;
+    this.lure = new Lure(this.renderer.domElement);
 
     this.spark = new SparkRenderer({ renderer: this.renderer });
     this.scene.add(this.spark);
@@ -352,9 +355,12 @@ export class SplatBoidsEngine {
     // Wandering attractor on a slow Lissajous curve keeps the flock exploring.
     const b = this.params.bound * 0.55;
     const t = this.time * 0.13;
-    this.attractor = [b * Math.sin(t * 1.3), b * 0.6 * Math.sin(t * 1.7 + 1.0), b * Math.cos(t * 0.9)];
-    this.attractorMarker.position.set(...this.attractor);
-    this.attractorMarker.visible = this.render.showAttractor && this.params.attractor > 0;
+    const at = this.attractor;
+    at[0] = b * Math.sin(t * 1.3); at[1] = b * 0.6 * Math.sin(t * 1.7 + 1.0); at[2] = b * Math.cos(t * 0.9);
+    const luring = this.lure.active;
+    if (luring) this.lure.place(this.camera, this.controls.target, this.params.bound, at);
+    this.attractorMarker.position.set(at[0], at[1], at[2]);
+    this.attractorMarker.visible = luring || (this.render.showAttractor && this.params.attractor > 0);
     this.bounds.scale.setScalar(this.params.bound * 2);
 
     // The GPU can go away under us (driver reset, sleep). Try it once more, then stay on the CPU.
@@ -362,7 +368,7 @@ export class SplatBoidsEngine {
 
     if (this.sim) {
       const t0 = performance.now();
-      this.sim.tick(dt, this.time, this.params, this.attractor);
+      this.sim.tick(dt, this.time, luring ? { ...this.params, attractor: LURE_STRENGTH } : this.params, at);
       this.writeSplats();
       const ms = performance.now() - t0;
       this.simMs = this.simMs * 0.9 + ms * 0.1;
@@ -551,6 +557,7 @@ export class SplatBoidsEngine {
     this.rtScene.dispose();
     this.rtBack.dispose();
     this.controls.dispose();
+    this.lure.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
