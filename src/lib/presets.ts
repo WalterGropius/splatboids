@@ -171,15 +171,37 @@ export const BUILTIN_PRESETS: { name: string; settings: Settings }[] = [
 
 const STORAGE_KEY = "splatboids.presets.v1";
 
-/** Fill in anything a saved preset is missing (older versions, hand-edited JSON). */
+type Range = Pick<SliderSpec<string>, "key" | "min" | "max">;
+
+/** Numbers without a slider still need limits: they size the simulation grid. */
+const HIDDEN_RANGES: Range[] = [
+  { key: "bound", min: 1, max: 40 },
+  { key: "boundForce", min: 0, max: 20 },
+];
+
+/** Take what `given` has for each default, if it is the right type, clamped to its slider. */
+function clean<T extends object>(defaults: T, given: unknown, ranges: Range[] = []): T {
+  const out = { ...defaults } as Record<string, unknown>;
+  const src = (given ?? {}) as Record<string, unknown>;
+  for (const key of Object.keys(out)) {
+    const v = src[key];
+    if (typeof v !== typeof out[key] || Number.isNaN(v)) continue;
+    const range = ranges.find((r) => r.key === key);
+    out[key] = range ? Math.min(range.max, Math.max(range.min, v as number)) : v;
+  }
+  return out as T;
+}
+
+/**
+ * Fill in anything a saved preset is missing (older versions, hand-edited JSON) and pull the
+ * rest into range: share links come from strangers, and a huge lattice would hang the tab.
+ */
 export function normalize(s: Partial<Settings> | null | undefined): Settings {
-  const jelly = { ...D.jelly, ...(s?.jelly ?? {}) };
+  const jelly = clean(D.jelly, s?.jelly, [...JELLY_PHYSICS_SLIDERS, ...JELLY_SURFACE_SLIDERS, ...JELLY_OPTIC_SLIDERS]);
   if (!(["off", "blobs", "flock"] as JellyMode[]).includes(jelly.mode)) jelly.mode = D.jelly.mode;
-  return {
-    params: { ...D.params, ...(s?.params ?? {}) },
-    render: { ...D.render, ...(s?.render ?? {}) },
-    jelly,
-  };
+  const render = clean(D.render, s?.render, SPLAT_SLIDERS);
+  if (!COLOR_MODES.includes(render.colorMode)) render.colorMode = D.render.colorMode;
+  return { params: clean(D.params, s?.params, [...FLOCK_SLIDERS, ...HIDDEN_RANGES]), render, jelly };
 }
 
 export function loadUserPresets(): { name: string; settings: Settings }[] {

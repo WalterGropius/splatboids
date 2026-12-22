@@ -54,6 +54,8 @@ export interface BoidSim {
   readonly data: Float32Array;
   /** Incremented every time `data` receives a new simulation step. */
   readonly version: number;
+  /** True once the backend has died (GPU reset, driver crash) and `data` will never change again. */
+  readonly lost?: boolean;
   /** Advance (or schedule an advance of) the simulation. Never blocks the frame. */
   tick(dt: number, time: number, params: BoidParams, attractorPos: [number, number, number]): void;
   dispose(): void;

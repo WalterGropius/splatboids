@@ -148,6 +148,7 @@ export class JellySim {
   private hashCell = 1;
   private hashCount = new Uint32Array(1);
   private hashStart = new Uint32Array(1);
+  private hashCursor = new Uint32Array(1);
   private hashIdx: Uint32Array;
   private cellOf: Uint32Array;
 
@@ -230,6 +231,8 @@ export class JellySim {
 
   /** Advance the jello by dt, dragged by the flock flow in `flow`. */
   step(dt: number, P: JellyParams, flow: FlowGrid | null, boidsPerCell: number) {
+    // Coarse clocks can report a zero-length frame; velocities are divided by dt below.
+    if (!(dt > 0)) return;
     dt = Math.min(dt, 1 / 30);
     const SUB = 2;
     const h = dt / SUB;
@@ -311,7 +314,8 @@ export class JellySim {
     cx /= n; cy /= n; cz /= n;
 
     // Apq = Σ p qᵀ (column-major)
-    const A = new Float64Array(9);
+    const A = scratchA;
+    A.fill(0);
     for (let i = 0; i < n; i++) {
       const o = (start + i) * 3;
       const px = xp[o] - cx, py = xp[o + 1] - cy, pz = xp[o + 2] - cz;
@@ -323,9 +327,9 @@ export class JellySim {
 
     const R = extractRotation(A, blob.q);
     // Volume-preserving linear part: Apq · Aqq⁻¹ / cbrt(det)
-    const L = mul3(A, blob.aqqInv);
+    const L = mul3(A, blob.aqqInv, scratchL);
     const det = det3(L);
-    const M = new Float64Array(9);
+    const M = scratchM;
     if (det > 1e-8 && beta > 0) {
       const s = 1 / Math.cbrt(det);
       for (let k = 0; k < 9; k++) M[k] = beta * L[k] * s + (1 - beta) * R[k];
@@ -358,6 +362,7 @@ export class JellySim {
       this.hashDim = dim;
       this.hashCount = new Uint32Array(dim * dim * dim);
       this.hashStart = new Uint32Array(dim * dim * dim);
+      this.hashCursor = new Uint32Array(dim * dim * dim);
     }
     this.hashCell = cell;
     const org = -span / 2;
@@ -374,7 +379,8 @@ export class JellySim {
       st[c] = run;
       run += cnt[c];
     }
-    const cursor = new Uint32Array(st);
+    const cursor = this.hashCursor;
+    cursor.set(st);
     for (let i = 0; i < n; i++) this.hashIdx[cursor[this.cellOf[i]]++] = i;
 
     const d02 = d0 * d0;
@@ -423,8 +429,13 @@ export class JellySim {
 
 // ---------- small 3x3 helpers (column-major Float64Array(9))
 
-function mul3(a: Float64Array, b: Float64Array) {
-  const o = new Float64Array(9);
+// Reused every substep, so stepping the jello allocates nothing.
+const scratchA = new Float64Array(9);
+const scratchL = new Float64Array(9);
+const scratchM = new Float64Array(9);
+const scratchR = new Float64Array(9);
+
+function mul3(a: Float64Array, b: Float64Array, o: Float64Array) {
   for (let c = 0; c < 3; c++)
     for (let r = 0; r < 3; r++) o[c * 3 + r] = a[r] * b[c * 3] + a[3 + r] * b[c * 3 + 1] + a[6 + r] * b[c * 3 + 2];
   return o;
@@ -465,10 +476,10 @@ function quatToMat(q: [number, number, number, number], out: Float64Array) {
 /**
  * Rotational part of A, by the iterative method of Müller et al. 2016
  * ("A Robust Method to Extract the Rotational Part of Deformations").
- * Warm-started from (and writes back to) q.
+ * Warm-started from (and writes back to) q. The result is only valid until the next call.
  */
 function extractRotation(A: Float64Array, q: [number, number, number, number]) {
-  const R = new Float64Array(9);
+  const R = scratchR;
   for (let it = 0; it < 8; it++) {
     quatToMat(q, R);
     // ω = Σ r_i × a_i / |Σ r_i · a_i|

@@ -119,12 +119,18 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
   var nSep = 0u;
   var done = false;
 
+  // maxNeighbors cuts the search short in a crowd, so where it starts matters: begin at
+  // home and mirror the order per boid and step, or the whole flock leans to one corner.
+  let seed = j * 9781u + bitcast<u32>(P.time) * 6271u;
+  let flip = select(vec3i(-1), vec3i(1), hash3(seed ^ 0x9e3779b9u) > vec3f(0.5));
+
   let cc = cellCoord(p);
   let g = i32(P.gridDim);
-  for (var dz = -1; dz <= 1 && !done; dz++) {
-    for (var dy = -1; dy <= 1 && !done; dy++) {
-      for (var dx = -1; dx <= 1 && !done; dx++) {
-        let q = cc + vec3i(dx, dy, dz);
+  for (var iz = 0; iz < 3 && !done; iz++) {
+    for (var iy = 0; iy < 3 && !done; iy++) {
+      for (var ix = 0; ix < 3 && !done; ix++) {
+        // 0, 1, 2 -> 0, +1, -1
+        let q = cc + (vec3i(ix, iy, iz) - 3 * (vec3i(ix, iy, iz) / 2)) * flip;
         if (any(q < vec3i(0)) || any(q >= vec3i(g))) { continue; }
         let c = cellIndex(q);
         let s = cellStart[c];
@@ -156,7 +162,6 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
   let edge = max(abs(p) - vec3f(P.bound * 0.8), vec3f(0.0));
   acc -= sign(p) * edge * P.wBound * P.maxSpeed;
 
-  let seed = j * 9781u + bitcast<u32>(P.time) * 6271u;
   acc += (hash3(seed) - vec3f(0.5)) * 2.0 * P.noise;
 
   v += acc * P.dt;

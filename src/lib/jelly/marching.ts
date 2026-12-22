@@ -12,6 +12,16 @@ const EDGES = [
   [0, 4], [1, 5], [2, 6], [3, 7],
 ] as const;
 
+// Sample offsets of each edge's two corners, flattened for the hot loop.
+const EDGE_A = new Uint8Array(EDGES.map((e) => e[0]));
+const EDGE_B = new Uint8Array(EDGES.map((e) => e[1]));
+const CX = new Uint8Array(CORNERS.map((c) => c[0]));
+const CY = new Uint8Array(CORNERS.map((c) => c[1]));
+const CZ = new Uint8Array(CORNERS.map((c) => c[2]));
+// An edge on a cell's -x face is the same edge as one on the previous cell's +x face.
+const FROM_PREV = new Int8Array(12).fill(-1);
+FROM_PREV[3] = 1; FROM_PREV[7] = 5; FROM_PREV[8] = 9; FROM_PREV[11] = 10;
+
 /**
  * Scalar field on an n³ lattice that also carries a weighted RGB color, plus a
  * marching-cubes polygonizer. The output is a non-indexed triangle soup with
@@ -37,6 +47,11 @@ export class FieldGrid {
   // Bounding box of written samples (inclusive), so polygonize can skip empty space.
   minX = 0; minY = 0; minZ = 0; maxX = -1; maxY = -1; maxZ = -1;
 
+  private corner = new Int32Array(8);
+  private val = new Float32Array(8);
+  /** 12 candidate edge vertices of the current cell: position, normal, color. */
+  private ev = new Float32Array(12 * 9);
+
   constructor(n: number, origin: number, span: number) {
     this.n = n;
     this.origin = origin;
@@ -46,14 +61,23 @@ export class FieldGrid {
     this.r = new Float32Array(total);
     this.g = new Float32Array(total);
     this.b = new Float32Array(total);
+    for (let c = 0; c < 8; c++) this.corner[c] = CORNERS[c][0] + CORNERS[c][1] * n + CORNERS[c][2] * n * n;
     this.ensure(65536);
   }
 
   clear() {
-    this.field.fill(0);
-    this.r.fill(0);
-    this.g.fill(0);
-    this.b.fill(0);
+    // Everything outside the written box is still zero.
+    const { n, minX, maxX } = this;
+    for (let z = this.minZ; z <= this.maxZ; z++) {
+      for (let y = this.minY; y <= this.maxY; y++) {
+        const row = (z * n + y) * n;
+        const a = row + minX, e = row + maxX + 1;
+        this.field.fill(0, a, e);
+        this.r.fill(0, a, e);
+        this.g.fill(0, a, e);
+        this.b.fill(0, a, e);
+      }
+    }
     this.minX = this.minY = this.minZ = this.n;
     this.maxX = this.maxY = this.maxZ = -1;
   }
@@ -104,6 +128,24 @@ export class FieldGrid {
     }
   }
 
+  /**
+   * Zero the written samples on the grid's outermost faces, so jello pressed against
+   * the edge of the grid gets a cap there instead of an open hole.
+   */
+  private sealBorder() {
+    const { n, field, minX, minY, minZ, maxX, maxY, maxZ } = this;
+    const last = n - 1;
+    if (minX > 0 && minY > 0 && minZ > 0 && maxX < last && maxY < last && maxZ < last) return;
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let y = minY; y <= maxY; y++) {
+        const row = (z * n + y) * n;
+        if (z === 0 || z === last || y === 0 || y === last) field.fill(0, row + minX, row + maxX + 1);
+        if (minX === 0) field[row] = 0;
+        if (maxX === last) field[row + last] = 0;
+      }
+    }
+  }
+
   private ensure(vertices: number) {
     if (this.positions.length >= vertices * 3) return;
     const size = Math.max(vertices * 3, this.positions.length * 2);
@@ -119,65 +161,64 @@ export class FieldGrid {
 
   /** Run marching cubes over the written region. Returns the vertex count. */
   polygonize(iso: number, maxVertices: number) {
-    const { n, field, origin, cell, r, g, b } = this;
+    const { n, field, origin, cell, r, g, b, corner, val, ev } = this;
     this.vertexCount = 0;
     if (this.maxX < 0) return 0;
+    this.sealBorder();
     // One sample of padding so the iso surface closes where it meets the region edge.
     const x0 = Math.max(0, this.minX - 1), x1 = Math.min(n - 2, this.maxX);
     const y0 = Math.max(0, this.minY - 1), y1 = Math.min(n - 2, this.maxY);
     const z0 = Math.max(0, this.minZ - 1), z1 = Math.min(n - 2, this.maxZ);
     const sy = n, sz = n * n;
-    const corner = new Int32Array(8);
-    for (let c = 0; c < 8; c++) corner[c] = CORNERS[c][0] + CORNERS[c][1] * sy + CORNERS[c][2] * sz;
-    const val = new Float32Array(8);
-    // 12 candidate edge vertices: position, normal, color.
-    const ev = new Float32Array(12 * 9);
-
-    // Gradient by central differences, clamped at the borders.
-    const grad = (q: number, x: number, y: number, z: number, out: Float32Array, o: number) => {
-      out[o] = field[x > 0 ? q - 1 : q] - field[x < n - 1 ? q + 1 : q];
-      out[o + 1] = field[y > 0 ? q - sy : q] - field[y < n - 1 ? q + sy : q];
-      out[o + 2] = field[z > 0 ? q - sz : q] - field[z < n - 1 ? q + sz : q];
-    };
-    const ga = new Float32Array(3), gb = new Float32Array(3);
 
     for (let z = z0; z <= z1; z++) {
       for (let y = y0; y <= y1; y++) {
-        let q = (z * n + y) * n + x0;
-        for (let x = x0; x <= x1; x++, q++) {
-          let idx = 0;
-          for (let c = 0; c < 8; c++) {
-            const v = field[q + corner[c]];
-            val[c] = v;
-            if (v < iso) idx |= 1 << c;
-          }
+        const row = (z * n + y) * n;
+        // The corners on this cell's -x face are the previous cell's +x face: carry their bits.
+        let right = faceBits(field, row + x0, sy, sz, iso);
+        let prevBits = 0;
+        for (let x = x0, q = row + x0; x <= x1; x++, q++) {
+          const left = right;
+          right = faceBits(field, q + 1, sy, sz, iso);
+          // left holds corners 0,3,4,7 as bits 0,3,4,7; right holds 1,2,5,6 shifted the same way.
+          const idx = left | ((right & 0x11) << 1) | ((right & 0x88) >> 1);
           const bits = edgeTable[idx];
+          const fromPrev = prevBits;
+          prevBits = bits;
           if (bits === 0) continue;
 
+          for (let c = 0; c < 8; c++) val[c] = field[q + corner[c]];
+          // Reuse before computing: the previous cell's vertices are about to be overwritten.
+          for (let e = 0; e < 12; e++) {
+            const p = FROM_PREV[e];
+            if (p >= 0 && fromPrev & (1 << p)) for (let k = 0; k < 9; k++) ev[e * 9 + k] = ev[p * 9 + k];
+          }
           for (let e = 0; e < 12; e++) {
             if (!(bits & (1 << e))) continue;
-            const ca = EDGES[e][0], cb = EDGES[e][1];
+            if (FROM_PREV[e] >= 0 && fromPrev & (1 << FROM_PREV[e])) continue;
+            const ca = EDGE_A[e], cb = EDGE_B[e];
             const va = val[ca], vb = val[cb];
             const t = Math.abs(vb - va) > 1e-9 ? (iso - va) / (vb - va) : 0.5;
-            const A = CORNERS[ca], B = CORNERS[cb];
+            const xa = x + CX[ca], ya = y + CY[ca], za = z + CZ[ca];
+            const xb = x + CX[cb], yb = y + CY[cb], zb = z + CZ[cb];
             const o = e * 9;
-            ev[o] = origin + (x + A[0] + (B[0] - A[0]) * t) * cell;
-            ev[o + 1] = origin + (y + A[1] + (B[1] - A[1]) * t) * cell;
-            ev[o + 2] = origin + (z + A[2] + (B[2] - A[2]) * t) * cell;
+            ev[o] = origin + (xa + (xb - xa) * t) * cell;
+            ev[o + 1] = origin + (ya + (yb - ya) * t) * cell;
+            ev[o + 2] = origin + (za + (zb - za) * t) * cell;
+            // Normal = minus the density gradient, interpolated between both ends.
             const qa = q + corner[ca], qb = q + corner[cb];
-            grad(qa, x + A[0], y + A[1], z + A[2], ga, 0);
-            grad(qb, x + B[0], y + B[1], z + B[2], gb, 0);
-            let nx = ga[0] + (gb[0] - ga[0]) * t;
-            let ny = ga[1] + (gb[1] - ga[1]) * t;
-            let nz = ga[2] + (gb[2] - ga[2]) * t;
-            const nl = Math.hypot(nx, ny, nz) || 1;
-            nx /= nl; ny /= nl; nz /= nl;
-            ev[o + 3] = nx; ev[o + 4] = ny; ev[o + 5] = nz;
-            // Color = weighted average of the accumulated color at both ends.
-            const wa = Math.max(va, 1e-6), wb = Math.max(vb, 1e-6);
-            ev[o + 6] = (r[qa] / wa) * (1 - t) + (r[qb] / wb) * t;
-            ev[o + 7] = (g[qa] / wa) * (1 - t) + (g[qb] / wb) * t;
-            ev[o + 8] = (b[qa] / wa) * (1 - t) + (b[qb] / wb) * t;
+            const s = 1 - t;
+            const nx = slope(field, qa, xa, n, 1) * s + slope(field, qb, xb, n, 1) * t;
+            const ny = slope(field, qa, ya, n, sy) * s + slope(field, qb, yb, n, sy) * t;
+            const nz = slope(field, qa, za, n, sz) * s + slope(field, qb, zb, n, sz) * t;
+            const nl = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+            ev[o + 3] = nx * nl; ev[o + 4] = ny * nl; ev[o + 5] = nz * nl;
+            // Color = accumulated color / accumulated weight, both taken at the vertex. (Dividing
+            // at each end first would blend in black from a corner that no ball reached.)
+            const w = 1 / Math.max(va * s + vb * t, 1e-6);
+            ev[o + 6] = (r[qa] * s + r[qb] * t) * w;
+            ev[o + 7] = (g[qa] * s + g[qb] * t) * w;
+            ev[o + 8] = (b[qa] * s + b[qb] * t) * w;
           }
 
           const base = idx * 16;
@@ -199,4 +240,16 @@ export class FieldGrid {
     }
     return this.vertexCount;
   }
+}
+
+/** Which of the four samples on a cell's x face are below iso, as marching-cubes bits 0, 3, 4, 7. */
+function faceBits(f: Float32Array, q: number, sy: number, sz: number, iso: number) {
+  return (
+    (f[q] < iso ? 1 : 0) | (f[q + sy] < iso ? 8 : 0) | (f[q + sz] < iso ? 16 : 0) | (f[q + sy + sz] < iso ? 128 : 0)
+  );
+}
+
+/** Falling central difference along one axis (`stride` apart), clamped at the borders. */
+function slope(f: Float32Array, q: number, i: number, n: number, stride: number) {
+  return f[i > 0 ? q - stride : q] - f[i < n - 1 ? q + stride : q];
 }

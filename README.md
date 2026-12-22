@@ -2,6 +2,8 @@
 
 A 3D boids flock where **every boid is a single procedural gaussian splat**: one anisotropic 3D gaussian per boid, stretched along its velocity. Alongside the splats, the flock can push **refractive marching-cubes jello** around, or become a liquid itself. It's built with Next.js, Three.js and [Spark](https://sparkjs.dev).
 
+![A flock of colored gaussian splats chasing the cursor around refractive jello blobs](docs/demo.gif)
+
 ## Pipeline
 
 ```
@@ -36,7 +38,7 @@ The jello runs beside the splats and has three modes: **Off**, **Jello blobs** a
 
 - **Built-in presets:** Jello playground, Splats only, Liquid flock, Jello on the floor, Glass marbles, Goo, Murmuration and Swarm.
 - **Randomize all** rolls every slider within a sensible range. The ⚄ button in each section rolls only that section. Boid count and jello resolution are left as they are.
-- **Save** stores the current settings by name in `localStorage`. **Copy link** encodes them in the URL (`#s=…`), and opening that link restores them.
+- **Save** stores the current settings by name in `localStorage`. **Copy link** encodes them in the URL (`#s=…`), and opening that link restores them (values outside the sliders' ranges are clamped).
 
 ## Run
 
@@ -45,10 +47,18 @@ npm install
 npm run dev     # http://localhost:3000
 ```
 
-WebGPU needs a recent Chrome, Edge or Safari. Other browsers fall back to the CPU sim.
+Needs Node 20.19 or newer. WebGPU needs a recent Chrome, Edge or Safari. Other browsers fall back to the CPU sim.
+
+```bash
+npm run build && npm start   # production build
+npm test                     # simulation, jello, mesher and preset tests
+npm run bench                # time the per-frame hot paths
+npm run lint
+```
 
 ## Controls
 
+- **Hold Shift:** the flock chases your cursor.
 - **Flock:** boid count, separation, alignment, cohesion, perception, personal space, speed, turn force, wander, attractor and max neighbors.
 - **Gaussians:** show or hide the splats, size, stretch along velocity, thickness, opacity, and color by heading, speed or neighbor density.
 - **Jello:** mode, blob count and size, stiffness, squish, flock push, gravity, damping, paint, surface resolution, blobbiness and threshold, IOR, refraction, dispersion, absorption, inner glow and gloss.

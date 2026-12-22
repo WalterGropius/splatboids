@@ -7,6 +7,7 @@ import { WebGpuBoidSim } from "./sim/webgpu";
 import { DEFAULT_JELLY, FlowGrid, type JellyParams, JellySim } from "./jelly/jelly";
 import { FieldGrid } from "./jelly/marching";
 import { createBackDepthMaterial, createBackdrop, createJellyMaterial } from "./jelly/materials";
+import { Lure, LURE_STRENGTH } from "./lure";
 
 export type ColorMode = "heading" | "speed" | "density";
 export type Backend = "auto" | "webgpu" | "cpu";
@@ -76,6 +77,9 @@ function palette(t: number, out: THREE.Color, mode: ColorMode) {
   return out;
 }
 
+/** Palette entries, sampled once per color mode: colors are packed to 8 bits per channel anyway. */
+const LUT_SIZE = 2048;
+
 export class SplatBoidsEngine {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -96,8 +100,14 @@ export class SplatBoidsEngine {
   private fpsAccum = 0;
   private simMs = 0;
   private color = new THREE.Color();
+  private lut = new Float32Array(LUT_SIZE * 3);
+  private lutMode: ColorMode | null = null;
   private disposed = false;
+  private count = 0;
+  private backend: Backend = "auto";
+  private gpuLosses = 0;
   private attractor: [number, number, number] = [0, 0, 0];
+  private lure: Lure;
   private floor: THREE.GridHelper;
   private backdrop: THREE.Mesh;
 
@@ -151,6 +161,7 @@ export class SplatBoidsEngine {
     this.controls.autoRotateSpeed = 0.35;
     this.controls.minDistance = 2;
     this.controls.maxDistance = 60;
+    this.lure = new Lure(this.renderer.domElement);
 
     this.spark = new SparkRenderer({ renderer: this.renderer });
     this.scene.add(this.spark);
@@ -192,12 +203,15 @@ export class SplatBoidsEngine {
     this.resizeObserver.observe(container);
     this.resize();
 
+    this.clock.connect(document); // time spent in a hidden tab doesn't count
     this.renderer.setAnimationLoop(() => this.frame());
   }
 
   /** (Re)build the simulation and the splat buffer for a new count / backend. */
   async rebuild(count: number, backend: Backend) {
     const token = ++this.building;
+    this.count = count;
+    this.backend = backend;
     this.sim?.dispose();
     this.sim = null;
 
@@ -239,6 +253,19 @@ export class SplatBoidsEngine {
     this.rtBack.setSize(this.bufferSize.x, this.bufferSize.y);
   }
 
+  /** The palette of the current color mode as a table (rgb per entry). */
+  private ensureLut(mode: ColorMode) {
+    if (this.lutMode !== mode) {
+      this.lutMode = mode;
+      for (let i = 0; i < LUT_SIZE; i++) {
+        // heading wraps around, the other two run from 0 to 1 inclusive
+        const c = palette(mode === "heading" ? i / LUT_SIZE : i / (LUT_SIZE - 1), this.color, mode);
+        this.lut[i * 3] = c.r; this.lut[i * 3 + 1] = c.g; this.lut[i * 3 + 2] = c.b;
+      }
+    }
+    return this.lut;
+  }
+
   /** Encode every boid as one anisotropic gaussian aligned to its velocity. */
   private writeSplats() {
     const sim = this.sim;
@@ -266,7 +293,7 @@ export class SplatBoidsEngine {
       field.clear();
       this.fieldDirty = true;
     }
-    const c = this.color;
+    const lut = this.ensureLut(colorMode);
     const invTau = 1 / (Math.PI * 2);
     const speedRange = Math.max(maxSpeed - minSpeed, 1e-3);
 
@@ -274,7 +301,7 @@ export class SplatBoidsEngine {
       const o = i * FLOATS_PER_BOID;
       const px = d[o], py = d[o + 1], pz = d[o + 2];
       const vx = d[o + 4], vy = d[o + 5], vz = d[o + 6];
-      const sp = Math.hypot(vx, vy, vz) || 1e-6;
+      const sp = Math.sqrt(vx * vx + vy * vy + vz * vz) || 1e-6;
       const dx = vx / sp, dy = vy / sp, dz = vz / sp;
 
       // Shortest-arc rotation taking local +X onto the heading:
@@ -283,7 +310,7 @@ export class SplatBoidsEngine {
       if (qw < 1e-5) {
         qx = 0; qy = 0; qz = 1; qw = 0; // heading == -X: rotate 180° about Z
       } else {
-        const ql = Math.hypot(qy, qz, qw);
+        const ql = Math.sqrt(qy * qy + qz * qz + qw * qw);
         qy /= ql; qz /= ql; qw /= ql;
       }
 
@@ -291,17 +318,19 @@ export class SplatBoidsEngine {
       const along = splatScale * (1 + stretch * s01);
       const across = splatScale * thickness;
 
+      let ci: number;
       if (colorMode === "heading") {
-        palette(Math.atan2(dz, dx) * invTau + 0.5 + dy * 0.15, c, colorMode);
-      } else if (colorMode === "speed") {
-        palette(s01, c, colorMode);
+        const hue = Math.atan2(dz, dx) * invTau + 0.5 + dy * 0.15; // -0.15 … 1.15
+        ci = Math.round((hue + 1) * LUT_SIZE) & (LUT_SIZE - 1);
       } else {
-        palette(Math.min(d[o + 3] / Math.max(maxNeighbors, 1), 1), c, colorMode);
+        const v = colorMode === "speed" ? s01 : Math.min(d[o + 3] / Math.max(maxNeighbors, 1), 1);
+        ci = Math.round(v * (LUT_SIZE - 1));
       }
+      const cr = lut[ci * 3], cg = lut[ci * 3 + 1], cb = lut[ci * 3 + 2];
 
-      if (showSplats) setPackedSplat(arr, i, px, py, pz, along, across, across, qx, qy, qz, qw, opacity, c.r, c.g, c.b);
-      if (flow) flow.deposit(px, py, pz, vx, vy, vz, c.r, c.g, c.b);
-      else if (field && i % stride === 0) field.addBall(px, py, pz, ballR, ballW, c.r, c.g, c.b);
+      if (showSplats) setPackedSplat(arr, i, px, py, pz, along, across, across, qx, qy, qz, qw, opacity, cr, cg, cb);
+      if (flow) flow.deposit(px, py, pz, vx, vy, vz, cr, cg, cb);
+      else if (field && i % stride === 0) field.addBall(px, py, pz, ballR, ballW, cr, cg, cb);
     }
 
     if (flow) {
@@ -319,20 +348,27 @@ export class SplatBoidsEngine {
   private frame() {
     if (this.disposed) return;
     this.clock.update();
-    const dt = Math.min(this.clock.getDelta(), 0.1);
+    const elapsed = this.clock.getDelta();
+    const dt = Math.min(elapsed, 0.1);
     this.time += dt;
 
     // Wandering attractor on a slow Lissajous curve keeps the flock exploring.
     const b = this.params.bound * 0.55;
     const t = this.time * 0.13;
-    this.attractor = [b * Math.sin(t * 1.3), b * 0.6 * Math.sin(t * 1.7 + 1.0), b * Math.cos(t * 0.9)];
-    this.attractorMarker.position.set(...this.attractor);
-    this.attractorMarker.visible = this.render.showAttractor && this.params.attractor > 0;
+    const at = this.attractor;
+    at[0] = b * Math.sin(t * 1.3); at[1] = b * 0.6 * Math.sin(t * 1.7 + 1.0); at[2] = b * Math.cos(t * 0.9);
+    const luring = this.lure.active;
+    if (luring) this.lure.place(this.camera, this.controls.target, this.params.bound, at);
+    this.attractorMarker.position.set(at[0], at[1], at[2]);
+    this.attractorMarker.visible = luring || (this.render.showAttractor && this.params.attractor > 0);
     this.bounds.scale.setScalar(this.params.bound * 2);
+
+    // The GPU can go away under us (driver reset, sleep). Try it once more, then stay on the CPU.
+    if (this.sim?.lost) this.rebuild(this.count, this.gpuLosses++ ? "cpu" : this.backend);
 
     if (this.sim) {
       const t0 = performance.now();
-      this.sim.tick(dt, this.time, this.params, this.attractor);
+      this.sim.tick(dt, this.time, luring ? { ...this.params, attractor: LURE_STRENGTH } : this.params, at);
       this.writeSplats();
       const ms = performance.now() - t0;
       this.simMs = this.simMs * 0.9 + ms * 0.1;
@@ -353,7 +389,7 @@ export class SplatBoidsEngine {
     this.draw(jellyVisible);
 
     this.frames++;
-    this.fpsAccum += dt;
+    this.fpsAccum += elapsed; // not dt: the clamp would hide anything below 10 fps
     if (this.fpsAccum >= 0.5) {
       this.onStats?.({
         fps: this.frames / this.fpsAccum,
@@ -512,6 +548,7 @@ export class SplatBoidsEngine {
     this.building++;
     this.renderer.setAnimationLoop(null);
     this.resizeObserver.disconnect();
+    this.clock.dispose();
     this.sim?.dispose();
     this.mesh?.dispose();
     this.jellyGeom.dispose();
@@ -520,6 +557,7 @@ export class SplatBoidsEngine {
     this.rtScene.dispose();
     this.rtBack.dispose();
     this.controls.dispose();
+    this.lure.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
