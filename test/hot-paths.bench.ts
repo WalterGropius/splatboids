@@ -15,6 +15,11 @@ describe("per frame", () => {
     sim.data.set(start); // always the same flock, so runs compare
     sim.tick(1 / 60, 0, DEFAULT_PARAMS, [0, 0, 0]);
   });
+  const plain = new CpuBoidSim(15000, DEFAULT_PARAMS.bound, false);
+  bench("CPU sim, 15k boids, no WebAssembly", () => {
+    plain.data.set(start);
+    plain.tick(1 / 60, 0, DEFAULT_PARAMS, [0, 0, 0]);
+  });
 
   const J = BUILTIN_PRESETS[0].settings.jelly;
   const jelly = new JellySim(J.blobs, J.blobSize, DEFAULT_PARAMS.bound);

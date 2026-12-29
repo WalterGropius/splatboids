@@ -1,8 +1,10 @@
+import { createNeighbourSearch } from "./neighbours";
 import { type BoidParams, type BoidSim, FLOATS_PER_BOID, gridFor, seedBoids } from "./types";
 
 /**
  * CPU fallback: the same algorithm as the WGSL kernels (uniform grid built with a
- * counting sort, 27-cell neighborhood, Reynolds steering), in plain typed arrays.
+ * counting sort, 27-cell neighborhood, Reynolds steering). The neighborhood search, most of
+ * the work, is WebAssembly SIMD where the browser has it (neighbours.ts).
  */
 export class CpuBoidSim implements BoidSim {
   readonly kind = "cpu" as const;
@@ -11,20 +13,19 @@ export class CpuBoidSim implements BoidSim {
   version = 0;
 
   private next: Float32Array;
-  /** Boid state in cell order, so a neighborhood is a few contiguous runs of memory. */
-  private sorted: Float32Array;
+  /** Holds the boids in cell order, so a neighborhood is a few contiguous runs of memory. */
+  private near: ReturnType<typeof createNeighbourSearch>;
   private cellOf: Uint32Array;
-  private cellStart = new Uint32Array(0); // numCells + 1 entries
   private cursor = new Uint32Array(0);
   private sortedIdx: Uint32Array;
   private acc = new Float64Array(3);
   private seed = 1;
 
-  constructor(count: number, bound: number) {
+  constructor(count: number, bound: number, allowWasm = true) {
     this.count = count;
     this.data = seedBoids(count, bound);
     this.next = new Float32Array(this.data.length);
-    this.sorted = new Float32Array(this.data.length);
+    this.near = createNeighbourSearch(count, allowWasm);
     this.cellOf = new Uint32Array(count);
     this.sortedIdx = new Uint32Array(count);
   }
@@ -45,11 +46,9 @@ export class CpuBoidSim implements BoidSim {
     const src = this.data;
     const dst = this.next;
     const { cellSize, dim, numCells, origin } = gridFor(P);
-    if (this.cursor.length !== numCells) {
-      this.cellStart = new Uint32Array(numCells + 1);
-      this.cursor = new Uint32Array(numCells);
-    }
-    const { cellStart, cursor, cellOf, sortedIdx, sorted, acc } = this;
+    if (this.cursor.length !== numCells) this.cursor = new Uint32Array(numCells);
+    const { cursor, cellOf, sortedIdx, acc } = this;
+    const { cellStart, limits, cap, out, crowd, scan, boids: [X, Y, Z, VX, VY, VZ] } = this.near;
     cursor.fill(0);
 
     const inv = 1 / cellSize;
@@ -77,14 +76,14 @@ export class CpuBoidSim implements BoidSim {
     for (let i = 0; i < n; i++) {
       const k = cursor[cellOf[i]]++;
       sortedIdx[k] = i;
-      const o = i * FLOATS_PER_BOID, q = k * FLOATS_PER_BOID;
-      sorted[q] = src[o]; sorted[q + 1] = src[o + 1]; sorted[q + 2] = src[o + 2];
-      sorted[q + 4] = src[o + 4]; sorted[q + 5] = src[o + 5]; sorted[q + 6] = src[o + 6];
+      const o = i * FLOATS_PER_BOID;
+      X[k] = src[o]; Y[k] = src[o + 1]; Z[k] = src[o + 2];
+      VX[k] = src[o + 4]; VY[k] = src[o + 5]; VZ[k] = src[o + 6];
     }
 
-    const perc2 = P.perception * P.perception;
-    const sep2 = P.separationRadius * P.separationRadius;
-    const maxN = P.maxNeighbors;
+    limits[0] = P.perception * P.perception;
+    limits[1] = P.separationRadius * P.separationRadius;
+    cap[0] = P.maxNeighbors;
     const { maxSpeed, minSpeed, maxForce } = P;
 
     // 4) update, in cell order
@@ -93,48 +92,16 @@ export class CpuBoidSim implements BoidSim {
       const o = i * FLOATS_PER_BOID;
       const px = src[o], py = src[o + 1], pz = src[o + 2];
       let vx = src[o + 4], vy = src[o + 5], vz = src[o + 6];
-      let alx = 0, aly = 0, alz = 0, chx = 0, chy = 0, chz = 0, sx = 0, sy = 0, sz = 0;
-      let cnt = 0, nSep = 0;
-      const cx = cl(px), cy = cl(py), cz = cl(pz);
-
       // maxNeighbors cuts the search short in a crowd, so where it starts matters: begin at
       // home and mirror the order per boid and step, or the whole flock leans to one corner.
-      const flip = i + this.version;
-      const mx = flip & 1 ? 1 : -1, my = flip & 2 ? 1 : -1, mz = flip & 4 ? 1 : -1;
-      const x0 = cx > 0 ? cx - 1 : 0, x1 = cx < dim - 1 ? cx + 1 : cx;
-
-      outer: for (let a = 0; a < 3; a++) {
-        const qz = cz + (a === 0 ? 0 : a === 1 ? mz : -mz);
-        if (qz < 0 || qz >= dim) continue;
-        for (let b = 0; b < 3; b++) {
-          const qy = cy + (b === 0 ? 0 : b === 1 ? my : -my);
-          if (qy < 0 || qy >= dim) continue;
-          // Cells along x are neighbors in memory too: scan all three as one run.
-          const row = (qz * dim + qy) * dim;
-          const s = cellStart[row + x0], e = cellStart[row + x1 + 1];
-          for (let k = mx > 0 ? s : e - 1; k >= s && k < e; k += mx) {
-            const q = k * FLOATS_PER_BOID;
-            const ddx = sorted[q] - px, ddy = sorted[q + 1] - py, ddz = sorted[q + 2] - pz;
-            const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-            if (d2 >= perc2 || k === self) continue;
-            alx += sorted[q + 4]; aly += sorted[q + 5]; alz += sorted[q + 6];
-            chx += sorted[q]; chy += sorted[q + 1]; chz += sorted[q + 2];
-            cnt++;
-            if (d2 < sep2 && d2 > 1e-8) {
-              sx -= ddx / d2; sy -= ddy / d2; sz -= ddz / d2;
-              nSep++;
-            }
-            if (cnt >= maxN) break outer;
-          }
-        }
-      }
+      const cnt = scan(self, cl(px), cl(py), cl(pz), i + this.version, dim);
 
       acc[0] = acc[1] = acc[2] = 0;
       if (cnt > 0) {
-        steer(acc, alx, aly, alz, vx, vy, vz, maxSpeed, maxForce, P.alignment);
-        steer(acc, chx / cnt - px, chy / cnt - py, chz / cnt - pz, vx, vy, vz, maxSpeed, maxForce, P.cohesion);
+        steer(acc, out[0], out[1], out[2], vx, vy, vz, maxSpeed, maxForce, P.alignment);
+        steer(acc, out[4] / cnt - px, out[5] / cnt - py, out[6] / cnt - pz, vx, vy, vz, maxSpeed, maxForce, P.cohesion);
       }
-      if (nSep > 0) steer(acc, sx, sy, sz, vx, vy, vz, maxSpeed, maxForce, P.separation);
+      if (crowd[0] > 0) steer(acc, out[8], out[9], out[10], vx, vy, vz, maxSpeed, maxForce, P.separation);
       if (P.attractor > 0)
         steer(acc, att[0] - px, att[1] - py, att[2] - pz, vx, vy, vz, maxSpeed, maxForce, P.attractor);
       let ax = acc[0], ay = acc[1], az = acc[2];
