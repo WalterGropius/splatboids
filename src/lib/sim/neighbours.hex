@@ -1,0 +1,109 @@
+0000: 00 61 73 6d                                                                                                 ; magic \0asm
+0004: 01 00 00 00                                                                                                 ; version 1
+0008: 01 0b                                                                                                       ; type section
+000a: 01 60 06 7f 7f 7f 7f 7f 7f 01 7f                                                                            ; 1 type: (self, cx, cy, cz, flip, dim) -> (count, or -1)
+0015: 03 02                                                                                                       ; function section
+0017: 01 00                                                                                                       ; 1 function, type 0
+0019: 05 04                                                                                                       ; memory section
+001b: 01 01 14 14                                                                                                 ; 1 memory, min 20, max 20 (1310720 bytes)
+001f: 07 11                                                                                                       ; export section
+0021: 02 06 6d 65 6d 6f 72 79 02 00                                                                               ; export "memory" -> mem 0
+002b: 04 73 63 61 6e 00 00                                                                                        ; export "scan" -> func 0
+0032: 0a 9a 0a                                                                                                    ; code section
+0035: 01 97 0a                                                                                                    ; 1 body
+0038: 02 18 7f 1a 7b                                                                                              ; locals 6..29 i32, 30..55 v128
+003d: 20 00 41 ff ff 01 4b 04 40 41 7f 0f 0b                                                                      ; if self >u 32767 return -1
+004a: 20 05 41 30 4b 04 40 41 7f 0f 0b                                                                            ; if dim >u 48 return -1
+0055: 20 00 41 02 74 fd 09 02 80 80 1c 21 1e                                                                      ; px = splat(x[self])
+0062: 20 00 41 02 74 fd 09 02 80 a0 24 21 1f                                                                      ; py = splat(y[self])
+006f: 20 00 41 02 74 fd 09 02 80 c0 2c 21 20                                                                      ; pz = splat(z[self])
+007c: 41 00 fd 09 02 00 21 21                                                                                     ; near = splat(f32[0]), perception squared
+0084: 41 00 fd 09 02 04 21 22                                                                                     ; close = splat(f32[4]), separation radius squared
+008c: 20 00 fd 11 21 23                                                                                           ; me = splat(self)
+0092: fd 0c 00 00 00 00 01 00 00 00 02 00 00 00 03 00 00 00 21 37                                                 ; iota = (0, 1, 2, 3)
+00a6: 41 00 28 02 08 21 1d                                                                                        ; cap = i32[8], most neighbours counted
+00ad: 20 04 41 01 71 21 06                                                                                        ; ahead = flip & 1: walk a row forwards or backwards
+00b4: 20 04 41 02 71 41 01 6b 21 09                                                                               ; my = (flip & 2) - 1
+00be: 20 04 41 04 71 41 01 76 41 01 6b 21 0a                                                                      ; mz = ((flip & 4) >> 1) - 1
+00cb: 20 01 20 01 41 00 4b 6b 21 0f                                                                               ; x0 = cx - (cx >u 0)
+00d5: 20 01 20 01 41 01 6a 20 05 49 6a 21 10                                                                      ; x1 = cx + (cx + 1 <u dim)
+00e2: 02 40                                                                                                       ; block: left once cap is reached
+00e4: 03 40                                                                                                       ; loop a = 0..2 over z: home, mz, -mz
+00e6: 20 03 20 08 6a 22 0e 20 05 49 04 40                                                                         ; qz = cz + dz; if qz <u dim
+00f2: 41 00 21 0c 41 00 21 07                                                                                     ; b = 0, dy = 0
+00fa: 03 40                                                                                                       ; loop b = 0..2 over y: home, my, -my
+00fc: 20 02 20 07 6a 22 0d 20 05 49 04 40                                                                         ; qy = cy + dy; if qy <u dim
+0108: 20 0e 20 05 6c 20 0d 6a 20 05 6c 21 11                                                                      ; row = (qz * dim + qy) * dim
+0115: 20 11 20 0f 6a 41 02 74 22 12 41 80 80 1b 4b 04 40 41 7f 0f 0b                                              ; s = (row + x0) * 4; if s >u 442368 return -1
+012a: 20 12 28 02 80 01 21 12                                                                                     ; s = cellStart[row + x0]
+0132: 20 11 20 10 6a 41 01 6a 41 02 74 22 13 41 80 80 1b 4b 04 40 41 7f 0f 0b                                     ; e = (row + x1 + 1) * 4; if e >u 442368 return -1
+014a: 20 13 28 02 80 01 21 13                                                                                     ; e = cellStart[row + x1 + 1]
+0152: 20 13 41 80 80 02 4b 04 40 41 7f 0f 0b                                                                      ; if e >u 32768 return -1
+015f: 20 13 20 12 6b 22 14 41 80 80 02 4b 04 40 41 7f 0f 0b                                                       ; len = e - s; if len >u 32768 return -1
+0171: 20 14 04 40                                                                                                 ; if len
+0175: 41 00 21 15                                                                                                 ; g = 0
+0179: 03 40                                                                                                       ; loop over 4 boids of the row
+017b: 41 04 20 14 20 15 6b 22 16 20 16 41 04 4b 1b 21 16                                                          ; m = min(4, len - g)
+018c: 20 12 20 15 6a 20 13 20 15 6b 20 16 6b 20 06 1b 21 17                                                       ; k = ahead ? s + g : e - g - m
+019e: 20 17 41 02 74 22 1c 41 fc ff 07 4b 04 40 41 7f 0f 0b                                                       ; at = k * 4; if at >u 131068 return -1
+01b0: 20 1c fd 00 02 80 80 1c 21 2d                                                                               ; x = xs[k..k+3]
+01ba: 20 1c fd 00 02 80 a0 24 21 2e                                                                               ; y = ys[k..k+3]
+01c4: 20 1c fd 00 02 80 c0 2c 21 2f                                                                               ; z = zs[k..k+3]
+01ce: 20 2d 20 1e fd e5 01 21 30                                                                                  ; dx = x - px
+01d7: 20 2e 20 1f fd e5 01 21 31                                                                                  ; dy = y - py
+01e0: 20 2f 20 20 fd e5 01 21 32                                                                                  ; dz = z - pz
+01e9: 20 30 20 30 fd e6 01 20 31 20 31 fd e6 01 fd e4 01 20 32 20 32 fd e6 01 fd e4 01 21 33                      ; d2 = dx * dx + dy * dy + dz * dz
+0206: 20 33 20 21 fd 43                                                                                           ; d2 < near
+020c: 20 17 fd 11 20 37 fd ae 01 20 23 fd 37 fd 4f                                                                ; and not (k + iota == me)
+021b: 20 37 20 16 fd 11 fd 39 fd 4e 21 34                                                                         ; and iota < m: in
+0227: 20 34 fd a4 01 22 18 04 40                                                                                  ; bits = bitmask(in); if bits
+0230: 20 18 69 21 19                                                                                              ; pc = popcnt(bits)
+0235: 20 1a 20 19 6a 20 1d 4a 04 40                                                                               ; if count + pc > cap, drop the boids met last
+023f: 41 00 21 11                                                                                                 ; t = 0
+0243: 03 40                                                                                                       ; loop t = 0..3
+0245: 20 1a 20 19 6a 20 1d 4a 04 40                                                                               ; if count + pc > cap
+024f: 20 18 41 80 80 80 80 78 20 18 67 76 73                                                                      ; bits without the highest
+025c: 20 18 20 18 41 01 6b 71                                                                                     ; bits without the lowest
+0264: 20 06 1b 21 18                                                                                              ; bits = ahead ? first : second
+0269: 20 19 41 01 6b 21 19                                                                                        ; pc -= 1
+0270: 0b                                                                                                          ; end if
+0271: 20 11 41 01 6a 22 11 41 04 49 0d 00 0b                                                                      ; t += 1; br_if loop (t <u 4); end
+027e: 20 34 20 18 fd 11 fd 0c 01 00 00 00 02 00 00 00 04 00 00 00 08 00 00 00 22 36 fd 4e 20 36 fd 37 fd 4e 21 34 ; in &= (bits & (1, 2, 4, 8)) == (1, 2, 4, 8)
+02a2: 0b                                                                                                          ; end if
+02a3: 20 24 20 34 20 1c fd 00 02 80 e0 34 fd 4e fd e4 01 21 24                                                    ; alx += in & vxs[k..k+3]
+02b6: 20 25 20 34 20 1c fd 00 02 80 80 3d fd 4e fd e4 01 21 25                                                    ; aly += in & vys[k..k+3]
+02c9: 20 26 20 34 20 1c fd 00 02 80 a0 45 fd 4e fd e4 01 21 26                                                    ; alz += in & vzs[k..k+3]
+02dc: 20 27 20 34 20 2d fd 4e fd e4 01 21 27                                                                      ; chx += in & x
+02e9: 20 28 20 34 20 2e fd 4e fd e4 01 21 28                                                                      ; chy += in & y
+02f6: 20 29 20 34 20 2f fd 4e fd e4 01 21 29                                                                      ; chz += in & z
+0303: 20 1a 20 19 6a 21 1a                                                                                        ; count += pc
+030a: 20 34 20 33 20 22 fd 43 fd 4e 20 33 43 77 cc 2b 32 fd 13 fd 44 fd 4e 22 35                                  ; sep = in & d2 < close & d2 > 1e-8
+0323: fd a4 01 22 18 04 40                                                                                        ; bits = bitmask(sep); if bits
+032a: 20 1b 20 18 69 6a 21 1b                                                                                     ; crowd += popcnt(bits)
+0332: 20 35 43 00 00 80 3f fd 13 20 33 fd e7 01 fd 4e 21 36                                                       ; inv = sep & 1 / d2
+0344: 20 2a 20 30 20 36 fd e6 01 fd e5 01 21 2a                                                                   ; sx -= dx * inv
+0352: 20 2b 20 31 20 36 fd e6 01 fd e5 01 21 2b                                                                   ; sy -= dy * inv
+0360: 20 2c 20 32 20 36 fd e6 01 fd e5 01 21 2c                                                                   ; sz -= dz * inv
+036e: 0b                                                                                                          ; end if
+036f: 20 1a 20 1d 4e 0d 07                                                                                        ; br_if block (count >= cap)
+0376: 0b                                                                                                          ; end if
+0377: 20 15 41 04 6a 22 15 20 14 49 0d 00 0b                                                                      ; g += 4; br_if loop (g <u len); end
+0384: 0b                                                                                                          ; end if
+0385: 0b                                                                                                          ; end if
+0386: 20 09 41 00 20 07 6b 20 07 45 1b 21 07                                                                      ; dy = dy == 0 ? my : -dy
+0393: 20 0c 41 01 6a 22 0c 41 03 49 0d 00 0b                                                                      ; b += 1; br_if loop (b <u 3); end
+03a0: 0b                                                                                                          ; end if
+03a1: 20 0a 41 00 20 08 6b 20 08 45 1b 21 08                                                                      ; dz = dz == 0 ? mz : -dz
+03ae: 20 0b 41 01 6a 22 0b 41 03 49 0d 00 0b                                                                      ; a += 1; br_if loop (a <u 3); end
+03bb: 0b                                                                                                          ; end block
+03bc: 20 24 20 25 fd 0d 00 01 02 03 04 05 06 07 10 11 12 13 14 15 16 17 20 24 20 25 fd 0d 08 09 0a 0b 0c 0d 0e 0f 18 19 1a 1b 1c 1d 1e 1f fd e4 01 21 2d ; x = (alx02, alx13, aly02, aly13)
+03ed: 20 26 20 26 20 26 fd 0d 08 09 0a 0b 0c 0d 0e 0f 00 01 02 03 04 05 06 07 fd e4 01 21 2e                      ; y = (alz02, alz13, ..)
+040a: 41 00 20 2d 20 2e fd 0d 00 01 02 03 08 09 0a 0b 10 11 12 13 10 11 12 13 20 2d 20 2e fd 0d 04 05 06 07 0c 0d 0e 0f 14 15 16 17 14 15 16 17 fd e4 01 fd 0b 04 10 ; f32x4[16] = sum of velocities
+043f: 20 27 20 28 fd 0d 00 01 02 03 04 05 06 07 10 11 12 13 14 15 16 17 20 27 20 28 fd 0d 08 09 0a 0b 0c 0d 0e 0f 18 19 1a 1b 1c 1d 1e 1f fd e4 01 21 2d ; x = (chx02, chx13, chy02, chy13)
+0470: 20 29 20 29 20 29 fd 0d 08 09 0a 0b 0c 0d 0e 0f 00 01 02 03 04 05 06 07 fd e4 01 21 2e                      ; y = (chz02, chz13, ..)
+048d: 41 00 20 2d 20 2e fd 0d 00 01 02 03 08 09 0a 0b 10 11 12 13 10 11 12 13 20 2d 20 2e fd 0d 04 05 06 07 0c 0d 0e 0f 14 15 16 17 14 15 16 17 fd e4 01 fd 0b 04 20 ; f32x4[32] = sum of positions
+04c2: 20 2a 20 2b fd 0d 00 01 02 03 04 05 06 07 10 11 12 13 14 15 16 17 20 2a 20 2b fd 0d 08 09 0a 0b 0c 0d 0e 0f 18 19 1a 1b 1c 1d 1e 1f fd e4 01 21 2d ; x = (sx02, sx13, sy02, sy13)
+04f3: 20 2c 20 2c 20 2c fd 0d 08 09 0a 0b 0c 0d 0e 0f 00 01 02 03 04 05 06 07 fd e4 01 21 2e                      ; y = (sz02, sz13, ..)
+0510: 41 00 20 2d 20 2e fd 0d 00 01 02 03 08 09 0a 0b 10 11 12 13 10 11 12 13 20 2d 20 2e fd 0d 04 05 06 07 0c 0d 0e 0f 14 15 16 17 14 15 16 17 fd e4 01 fd 0b 04 30 ; f32x4[48] = push away from the close ones
+0545: 41 00 20 1b 36 02 40                                                                                        ; i32[64] = crowd
+054c: 20 1a 0b                                                                                                    ; return count, end

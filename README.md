@@ -19,7 +19,7 @@ WebGPU compute (or CPU fallback)        Spark (Three.js / WebGL2)
 ```
 
 - **Simulation** (`src/lib/sim/webgpu.ts`): five WGSL compute passes build a uniform spatial grid with a counting sort (atomics, then a single-workgroup prefix scan, then a scatter into cell-sorted order). Each boid then applies Reynolds separation, alignment and cohesion over its 27 neighboring cells. It also feels a soft wall, a wandering attractor and noise. The result is read back asynchronously with one step in flight, so the render loop never blocks.
-- **Fallback** (`src/lib/sim/cpu.ts`): the same algorithm on typed arrays. It's used automatically when WebGPU isn't available and is capped at 15k boids.
+- **Fallback** (`src/lib/sim/cpu.ts`): the same algorithm on typed arrays. It's used automatically when WebGPU isn't available and is capped at 15k boids. The neighbor search is a 1.4 kB WebAssembly SIMD module, about twice as fast per step as the plain JS it falls back to. Its source is machine code, one commented instruction group per line (`src/lib/sim/neighbours.hex`), checked with [zerolang](https://github.com/vercel-labs/zerolang) 0.20: `zero pack --file neighbours.hex --out neighbours.wasm`, `zero verify-wasm-leaf --wasm neighbours.wasm --target wasm32-browser`, then paste the base64 into `neighbours.ts`. A test fails if the two differ.
 - **Rendering** (`src/lib/engine.ts`): every new step is encoded straight into Spark's `PackedSplats` buffer with `setPackedSplat`. Spark handles the projection of each 3D covariance to a screen-space ellipse, the depth sort and the blending.
 
 ## Jello layer
